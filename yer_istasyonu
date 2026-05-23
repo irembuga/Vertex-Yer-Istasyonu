@@ -1,0 +1,1208 @@
+import sys
+import sqlite3
+import csv
+import random
+import math
+from datetime import datetime
+import pyqtgraph as pg
+from PyQt5.QtWidgets import (QApplication, QMainWindow, QWidget, QHBoxLayout,
+                             QVBoxLayout, QLabel, QPushButton, QStackedWidget,
+                             QGroupBox, QLineEdit, QComboBox, QTableWidget, QTableWidgetItem,
+                             QHeaderView, QMessageBox, QFileDialog, QGridLayout,
+                             QTextEdit, QSplitter, QSpinBox, QDoubleSpinBox, QCheckBox,
+                             QProgressBar, QTabWidget, QFrame)
+from PyQt5.QtCore import Qt, QTimer, QDateTime
+from PyQt5.QtGui import QFont, QColor
+
+from reportlab.pdfgen import canvas
+from reportlab.lib.pagesizes import A4
+from reportlab.lib import colors
+
+
+# ─────────────────────────────────────────────
+#  KULLANICILAR  (kullanici_adi: sifre: rol)
+# ─────────────────────────────────────────────
+KULLANICILAR = {
+    "admin":  {"sifre": "1234",   "rol": "Sistem Yöneticisi"},
+    "pilot":  {"sifre": "roket",  "rol": "Uçuş Operatörü"},
+    "izci":   {"sifre": "vertex", "rol": "Gözlemci"},
+}
+
+
+class AnaPencere(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("Vertex Roket Takımı – Yer İstasyonu v2.0")
+        self.setGeometry(100, 80, 1100, 720)
+        self.aktif_kullanici = ""
+        self.aktif_rol = ""
+
+        pg.setConfigOption('background', '#ffffff')
+        pg.setConfigOption('foreground', '#2c3e50')
+
+        self.setStyleSheet("""
+            QMainWindow { background-color: #f4f6f9; }
+            QWidget { font-family: 'Segoe UI', Arial; font-size: 13px; color: #333333; }
+            QGroupBox {
+                font-weight: bold; border: 1px solid #bdc3c7;
+                border-radius: 6px; margin-top: 15px; background-color: #ffffff;
+            }
+            QGroupBox::title { subcontrol-origin: margin; left: 12px; top: -8px; background-color: #ffffff; }
+            QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox {
+                padding: 6px; border: 1px solid #bdc3c7;
+                border-radius: 4px; background-color: #fdfdfd; color: #2c3e50;
+            }
+            QTableWidget {
+                background-color: #ffffff;
+                alternate-background-color: #f2f4f6;
+                border: 1px solid #bdc3c7;
+            }
+            QHeaderView::section {
+                background-color: #ecf0f1; padding: 6px;
+                border: 1px solid #bdc3c7; font-weight: bold; color: #2c3e50;
+            }
+            QTabWidget::pane { border: 1px solid #bdc3c7; background: #ffffff; }
+            QTabBar::tab {
+                background: #ecf0f1; border: 1px solid #bdc3c7;
+                padding: 6px 14px; border-bottom: none;
+            }
+            QTabBar::tab:selected { background: #ffffff; font-weight: bold; }
+            QTextEdit { background: #fdfdfd; border: 1px solid #bdc3c7; border-radius: 4px; }
+        """)
+
+        self.veritabani_olustur()
+
+        merkez = QWidget()
+        self.setCentralWidget(merkez)
+        ana = QVBoxLayout(merkez)
+        ana.setContentsMargins(0, 0, 0, 0)
+
+        self.sayfalar = QStackedWidget()
+        ana.addWidget(self.sayfalar)
+
+        self.sayfalar.addWidget(self.giris_sayfasi_olustur())    # 0
+        self.sayfalar.addWidget(self.ana_menu_olustur())          # 1
+        self.sayfalar.addWidget(self.telemetri_olustur())         # 2
+        self.sayfalar.addWidget(self.planlama_olustur())          # 3
+        self.sayfalar.addWidget(self.envanter_olustur())          # 4
+        self.sayfalar.addWidget(self.takim_olustur())             # 5
+        self.sayfalar.addWidget(self.hava_durumu_olustur())       # 6
+        self.sayfalar.addWidget(self.rapor_olustur())             # 7
+
+        # Uçuş simülasyonu değişkenleri
+        self.ucus_sayaci = QTimer()
+        self.ucus_sayaci.timeout.connect(self.ucusu_hesapla)
+        self.zaman = 0.0
+        self.zaman_verisi = []
+        self.irtifa_verisi = []
+        self.hiz_verisi = []
+        self.ivme_verisi = []
+
+        self.son_ruzgar = "0"
+        self.son_sicaklik = "20"
+        self.aktif_gorev_kodu = ""
+        self.aktif_ekip = ""
+
+        # Durum çubuğu
+        self.statusBar().showMessage("Sistem hazır – Lütfen giriş yapınız.")
+
+    # ══════════════════════════════════════════
+    #  VERİTABANI
+    # ══════════════════════════════════════════
+    def veritabani_olustur(self):
+        bag = sqlite3.connect("vertex_proje.db")
+        cur = bag.cursor()
+        cur.execute("""CREATE TABLE IF NOT EXISTS envanter (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            parca_adi TEXT, kategori TEXT, stok INTEGER,
+            durum TEXT, temin_tarihi TEXT, notlar TEXT)""")
+
+        cur.execute("""CREATE TABLE IF NOT EXISTS takim (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ad_soyad TEXT, birim TEXT, gorev TEXT, iletisim TEXT)""")
+
+        cur.execute("""CREATE TABLE IF NOT EXISTS ucuslar (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            gorev_kodu TEXT, irtifa REAL, hiz REAL, ivme REAL,
+            sure REAL, tarih TEXT, ruzgar TEXT, sicaklik TEXT, ekip TEXT,
+            notlar TEXT)""")
+
+        cur.execute("""CREATE TABLE IF NOT EXISTS gorevler (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            gorev_kodu TEXT UNIQUE, hedef_irtifa REAL, yuk_gram REAL,
+            motor TEXT, baslangic_tarihi TEXT, durum TEXT, notlar TEXT)""")
+
+        # Varsayılan takım üyeleri
+        cur.execute("SELECT COUNT(*) FROM takim")
+        if cur.fetchone()[0] == 0:
+            uyeler = [
+                ("İrem BUĞA",  "Aviyonik",    "Birim Kaptanı", "irem@vertex.com"),
+                ("Zeynep",     "Mekanik",      "Üye",           "zeynep@vertex.com"),
+                
+                
+            ]
+            cur.executemany("INSERT INTO takim (ad_soyad,birim,gorev,iletisim) VALUES (?,?,?,?)", uyeler)
+
+        bag.commit()
+        bag.close()
+
+    # ══════════════════════════════════════════
+    #  YARDIMCI: Üst başlık
+    # ══════════════════════════════════════════
+    def ust_baslik_olustur(self, baslik, renk):
+        kutu = QWidget()
+        kutu.setStyleSheet(f"background-color: {renk};")
+        kutu.setFixedHeight(52)
+        d = QHBoxLayout(kutu)
+        d.setContentsMargins(10, 0, 10, 0)
+
+        btn_geri = QPushButton("◀  Ana Menü")
+        btn_geri.setFixedSize(120, 36)
+        btn_geri.setStyleSheet("background-color: rgba(255,255,255,0.25); color: white; border-radius: 4px; font-weight: bold;")
+        btn_geri.clicked.connect(lambda: self.sayfalar.setCurrentIndex(1))
+
+        lbl = QLabel(baslik)
+        lbl.setAlignment(Qt.AlignCenter)
+        lbl.setFont(QFont("Segoe UI", 14, QFont.Bold))
+        lbl.setStyleSheet("color: white; background: transparent;")
+
+        self.lbl_kullanici_bilgi = QLabel(f"👤 {self.aktif_kullanici}  |  {self.aktif_rol}")
+        self.lbl_kullanici_bilgi.setStyleSheet("color: rgba(255,255,255,0.85); background: transparent; font-size: 11px;")
+        self.lbl_kullanici_bilgi.setFixedWidth(200)
+        self.lbl_kullanici_bilgi.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+
+        d.addWidget(btn_geri)
+        d.addWidget(lbl, 1)
+        d.addWidget(self.lbl_kullanici_bilgi)
+        return kutu
+
+    # ══════════════════════════════════════════
+    #  0. GİRİŞ SAYFASI
+    # ══════════════════════════════════════════
+    def giris_sayfasi_olustur(self):
+        sayfa = QWidget()
+        sayfa.setStyleSheet("background-color: #1a252f;")
+        d = QVBoxLayout(sayfa)
+        d.setAlignment(Qt.AlignCenter)
+
+        # Logo / başlık
+        lbl_logo = QLabel("🚀")
+        lbl_logo.setFont(QFont("Segoe UI", 48))
+        lbl_logo.setAlignment(Qt.AlignCenter)
+        lbl_logo.setStyleSheet("color: white; background: transparent;")
+
+        lbl_baslik = QLabel("VERTEX ROKET TAKIMI\nYER İSTASYONU")
+        lbl_baslik.setFont(QFont("Segoe UI", 20, QFont.Bold))
+        lbl_baslik.setAlignment(Qt.AlignCenter)
+        lbl_baslik.setStyleSheet("color: #2980b9; background: transparent; letter-spacing: 2px;")
+
+        lbl_versiyon = QLabel("v2.0  –  Tam Fonksiyonlu Sürüm")
+        lbl_versiyon.setAlignment(Qt.AlignCenter)
+        lbl_versiyon.setStyleSheet("color: #7f8c8d; background: transparent; font-size: 11px;")
+
+        # Form kutusu
+        kart = QFrame()
+        kart.setFixedSize(380, 300)
+        kart.setStyleSheet("background-color: #2c3e50; border-radius: 12px;")
+        kart_d = QVBoxLayout(kart)
+        kart_d.setContentsMargins(30, 25, 30, 25)
+        kart_d.setSpacing(12)
+
+        stil_input = "padding: 10px; border: 1px solid #3d5166; border-radius: 5px; background: #1a252f; color: white; font-size: 13px;"
+
+        self.kullanici_adi = QLineEdit()
+        self.kullanici_adi.setPlaceholderText("Kullanıcı Adı")
+        self.kullanici_adi.setStyleSheet(stil_input)
+
+        self.sifre = QLineEdit()
+        self.sifre.setPlaceholderText("Şifre")
+        self.sifre.setEchoMode(QLineEdit.Password)
+        self.sifre.setStyleSheet(stil_input)
+        self.sifre.returnPressed.connect(self.giris_yap)
+
+        self.hata_mesaji = QLabel("")
+        self.hata_mesaji.setStyleSheet("color: #e74c3c; font-weight: bold; background: transparent; font-size: 12px;")
+        self.hata_mesaji.setAlignment(Qt.AlignCenter)
+
+        btn_giris = QPushButton("SİSTEME GİRİŞ YAP")
+        btn_giris.setFixedHeight(46)
+        btn_giris.setStyleSheet("""
+            QPushButton { background-color: #2980b9; color: white; border-radius: 5px; font-weight: bold; font-size: 14px; }
+            QPushButton:hover { background-color: #3498db; }
+            QPushButton:pressed { background-color: #1a6a9a; }
+        """)
+        btn_giris.clicked.connect(self.giris_yap)
+
+        lbl_hint = QLabel("admin / 1234  |  pilot / roket  |  izci / vertex")
+        lbl_hint.setAlignment(Qt.AlignCenter)
+        lbl_hint.setStyleSheet("color: #5d6d7e; background: transparent; font-size: 10px;")
+
+        kart_d.addWidget(self.kullanici_adi)
+        kart_d.addWidget(self.sifre)
+        kart_d.addWidget(self.hata_mesaji)
+        kart_d.addWidget(btn_giris)
+        kart_d.addWidget(lbl_hint)
+
+        d.addWidget(lbl_logo)
+        d.addWidget(lbl_baslik)
+        d.addWidget(lbl_versiyon)
+        d.addSpacing(20)
+        d.addWidget(kart, alignment=Qt.AlignCenter)
+        return sayfa
+
+    def giris_yap(self):
+        k = self.kullanici_adi.text().strip()
+        s = self.sifre.text().strip()
+        if k in KULLANICILAR and KULLANICILAR[k]["sifre"] == s:
+            self.aktif_kullanici = k
+            self.aktif_rol = KULLANICILAR[k]["rol"]
+            self.kullanici_adi.clear()
+            self.sifre.clear()
+            self.hata_mesaji.setText("")
+            self.statusBar().showMessage(f"Hoş geldiniz, {k}  ({self.aktif_rol})")
+            self.sayfalar.setCurrentIndex(1)
+        else:
+            self.hata_mesaji.setText("❌  Hatalı kullanıcı adı veya şifre!")
+
+    # ══════════════════════════════════════════
+    #  1. ANA MENÜ
+    # ══════════════════════════════════════════
+    def ana_menu_olustur(self):
+        sayfa = QWidget()
+        sayfa.setStyleSheet("background-color: #f4f6f9;")
+        d = QVBoxLayout(sayfa)
+        d.setContentsMargins(30, 20, 30, 20)
+
+        # Üst bar
+        ust = QHBoxLayout()
+        lbl_baslik = QLabel("VERTEX  KONTROL  PANELİ")
+        lbl_baslik.setFont(QFont("Segoe UI", 20, QFont.Bold))
+        lbl_baslik.setStyleSheet("color: #2c3e50;")
+
+        self.lbl_saat = QLabel()
+        self.lbl_saat.setFont(QFont("Segoe UI", 13))
+        self.lbl_saat.setStyleSheet("color: #7f8c8d;")
+        self.lbl_saat.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+
+        saat_timer = QTimer(self)
+        saat_timer.timeout.connect(self._saati_guncelle)
+        saat_timer.start(1000)
+        self._saati_guncelle()
+
+        btn_cikis = QPushButton("Çıkış Yap")
+        btn_cikis.setFixedSize(100, 34)
+        btn_cikis.setStyleSheet("background-color: #e74c3c; color: white; border-radius: 4px; font-weight: bold;")
+        btn_cikis.clicked.connect(self._cikis_yap)
+
+        ust.addWidget(lbl_baslik)
+        ust.addStretch()
+        ust.addWidget(self.lbl_saat)
+        ust.addSpacing(10)
+        ust.addWidget(btn_cikis)
+        d.addLayout(ust)
+        d.addSpacing(10)
+
+        # Menü butonları
+        grid = QGridLayout()
+        grid.setSpacing(18)
+
+        menuler = [
+            ("🛰️", "Canlı Telemetri",      2, "#2980b9"),
+            ("📋", "Görev Planlama",        3, "#8e44ad"),
+            ("📦", "Donanım Envanteri",     4, "#16a085"),
+            ("👥", "Takım Yönetimi",        5, "#d35400"),
+            ("🌤️", "Hava Durumu Analizi",   6, "#d68910"),
+            ("📄", "Uçuş Raporları",        7, "#c0392b"),
+        ]
+        for i, (ikon, metin, idx, renk) in enumerate(menuler):
+            btn = QPushButton(f"{ikon}\n{metin}")
+            btn.setFixedSize(200, 100)
+            btn.setFont(QFont("Segoe UI", 12))
+            btn.setStyleSheet(f"""
+                QPushButton {{
+                    background-color: {renk}; color: white;
+                    font-weight: bold; border-radius: 10px;
+                    line-height: 1.6;
+                }}
+                QPushButton:hover {{ background-color: {renk}CC; }}
+                QPushButton:pressed {{ background-color: {renk}99; }}
+            """)
+            btn.clicked.connect(lambda ch, hedef=idx: self.sayfalar.setCurrentIndex(hedef))
+            grid.addWidget(btn, i // 3, i % 3, Qt.AlignCenter)
+
+        d.addLayout(grid)
+        d.addStretch()
+
+        # Alt bilgi
+        lbl_alt = QLabel("Vertex Roket Takımı  ·  Yer İstasyonu Yazılımı v2.0")
+        lbl_alt.setAlignment(Qt.AlignCenter)
+        lbl_alt.setStyleSheet("color: #bdc3c7; font-size: 11px;")
+        d.addWidget(lbl_alt)
+        return sayfa
+
+    def _saati_guncelle(self):
+        self.lbl_saat.setText(QDateTime.currentDateTime().toString("dd.MM.yyyy  hh:mm:ss"))
+
+    def _cikis_yap(self):
+        self.aktif_kullanici = ""
+        self.aktif_rol = ""
+        self.statusBar().showMessage("Oturum kapatıldı.")
+        self.sayfalar.setCurrentIndex(0)
+
+    # ══════════════════════════════════════════
+    #  2. TELEMETRİ
+    # ══════════════════════════════════════════
+    def telemetri_olustur(self):
+        sayfa = QWidget()
+        d = QVBoxLayout(sayfa)
+        tema = "#2980b9"
+        d.addWidget(self.ust_baslik_olustur("CANLI TELEMETRİ EKRANI", tema))
+
+        # Görev kodu + parametreler
+        ayar_kutusu = QHBoxLayout()
+        self.giris_gorev_kodu = QLineEdit()
+        self.giris_gorev_kodu.setPlaceholderText("Görev Kodu (Örn: VTX-TEST-01)")
+        self.giris_gorev_kodu.setStyleSheet(f"border: 2px solid {tema}; font-size: 13px; padding: 7px;")
+
+        self.tel_motor = QComboBox()
+        self.tel_motor.addItems(["KATI YAKIT – L3000", "HİBRİT – M2500", "KATI YAKIT – K1000"])
+
+        ayar_kutusu.addWidget(QLabel("Görev Kodu:", styleSheet="font-weight: bold;"))
+        ayar_kutusu.addWidget(self.giris_gorev_kodu, 2)
+        ayar_kutusu.addWidget(QLabel("Motor:", styleSheet="font-weight: bold;"))
+        ayar_kutusu.addWidget(self.tel_motor, 1)
+        d.addLayout(ayar_kutusu)
+
+        # Bilgi kartları
+        bilgi = QHBoxLayout()
+        self.lbl_irtifa = QLabel("İrtifa\n0 m")
+        self.lbl_hiz    = QLabel("Hız\n0 m/s")
+        self.lbl_ivme   = QLabel("İvme\n0 m/s²")
+        self.lbl_sure   = QLabel("Süre\n0.0 s")
+        self.lbl_durum  = QLabel("BEKLEMEDE")
+
+        for lbl in [self.lbl_irtifa, self.lbl_hiz, self.lbl_ivme, self.lbl_sure]:
+            lbl.setFont(QFont("Segoe UI", 11, QFont.Bold))
+            lbl.setAlignment(Qt.AlignCenter)
+            lbl.setStyleSheet(f"background:#fff; padding:10px; border-radius:6px; border:2px solid {tema}; color:{tema};")
+            bilgi.addWidget(lbl)
+
+        self.lbl_durum.setFont(QFont("Segoe UI", 11, QFont.Bold))
+        self.lbl_durum.setAlignment(Qt.AlignCenter)
+        self.lbl_durum.setStyleSheet(f"background:#fff; padding:10px; border-radius:6px; border:2px solid {tema}; color:{tema};")
+        bilgi.addWidget(self.lbl_durum)
+        d.addLayout(bilgi)
+
+        # Grafik sekmeli
+        sekmeler = QTabWidget()
+
+        self.grafik_irtifa = pg.PlotWidget(title="İrtifa – Zaman (m / s)")
+        self.grafik_irtifa.showGrid(x=True, y=True, alpha=0.3)
+        self.grafik_irtifa.setLabel('left', 'İrtifa (m)')
+        self.grafik_irtifa.setLabel('bottom', 'Zaman (s)')
+        self.cizgi_irtifa = self.grafik_irtifa.plot(pen=pg.mkPen(color=tema, width=2.5))
+
+        self.grafik_hiz = pg.PlotWidget(title="Hız – Zaman (m/s)")
+        self.grafik_hiz.showGrid(x=True, y=True, alpha=0.3)
+        self.grafik_hiz.setLabel('left', 'Hız (m/s)')
+        self.grafik_hiz.setLabel('bottom', 'Zaman (s)')
+        self.cizgi_hiz = self.grafik_hiz.plot(pen=pg.mkPen(color="#27ae60", width=2.5))
+
+        self.grafik_ivme = pg.PlotWidget(title="İvme – Zaman (m/s²)")
+        self.grafik_ivme.showGrid(x=True, y=True, alpha=0.3)
+        self.grafik_ivme.setLabel('left', 'İvme (m/s²)')
+        self.grafik_ivme.setLabel('bottom', 'Zaman (s)')
+        self.cizgi_ivme = self.grafik_ivme.plot(pen=pg.mkPen(color="#e74c3c", width=2.5))
+
+        sekmeler.addTab(self.grafik_irtifa, "📈 İrtifa")
+        sekmeler.addTab(self.grafik_hiz,    "⚡ Hız")
+        sekmeler.addTab(self.grafik_ivme,   "🔺 İvme")
+        d.addWidget(sekmeler)
+
+        # İlerleme çubuğu
+        self.tel_progress = QProgressBar()
+        self.tel_progress.setRange(0, 100)
+        self.tel_progress.setValue(0)
+        self.tel_progress.setStyleSheet(f"QProgressBar::chunk {{ background: {tema}; }}")
+        d.addWidget(self.tel_progress)
+
+        # Butonlar
+        btn_d = QHBoxLayout()
+        self.btn_firlat = QPushButton("🚀  Ateşlemeyi Başlat")
+        self.btn_firlat.setFixedHeight(46)
+        self.btn_firlat.setStyleSheet(f"background-color:{tema}; color:white; border-radius:5px; font-weight:bold; font-size:14px;")
+        self.btn_firlat.clicked.connect(self.firlatmayi_baslat)
+
+        btn_sifirla = QPushButton("🔄  Sıfırla")
+        btn_sifirla.setFixedHeight(46)
+        btn_sifirla.setStyleSheet("background-color:#7f8c8d; color:white; border-radius:5px; font-weight:bold; font-size:13px;")
+        btn_sifirla.clicked.connect(self.telemetriyi_sifirla)
+
+        btn_d.addWidget(self.btn_firlat, 3)
+        btn_d.addWidget(btn_sifirla, 1)
+        d.addLayout(btn_d)
+        return sayfa
+
+    def firlatmayi_baslat(self):
+        kodu = self.giris_gorev_kodu.text().strip()
+        if not kodu:
+            QMessageBox.warning(self, "Hata", "Lütfen fırlatma öncesi bir Görev Kodu giriniz.")
+            return
+
+        # Hava koşullarını kontrol et
+        try:
+            ruzgar = int(self.son_ruzgar)
+            if ruzgar > 30:
+                cevap = QMessageBox.question(self, "Uyarı",
+                    f"Rüzgar hızı {ruzgar} km/s — NO-GO koşulları!\nYine de devam etmek istiyor musunuz?",
+                    QMessageBox.Yes | QMessageBox.No)
+                if cevap == QMessageBox.No:
+                    return
+        except ValueError:
+            pass
+
+        self.aktif_gorev_kodu = kodu
+        bag = sqlite3.connect("vertex_proje.db")
+        uyeler = bag.cursor().execute("SELECT ad_soyad, gorev FROM takim").fetchall()
+        bag.close()
+        self.aktif_ekip = ", ".join([f"{u[0]} ({u[1]})" for u in uyeler])
+
+        self.btn_firlat.setEnabled(False)
+        self._durum_guncelle("UÇUŞ BAŞLADI", "#e74c3c")
+        self.zaman = 0.0
+        self.zaman_verisi = []
+        self.irtifa_verisi = []
+        self.hiz_verisi = []
+        self.ivme_verisi = []
+        self.tel_progress.setValue(0)
+
+        # Motor parametreleri
+        motor = self.tel_motor.currentText()
+        if "L3000" in motor:
+            self.rastgele_carpan = random.uniform(2.8, 4.2)
+            self.rastgele_tepe   = random.uniform(14.0, 20.0)
+        elif "M2500" in motor:
+            self.rastgele_carpan = random.uniform(3.5, 5.0)
+            self.rastgele_tepe   = random.uniform(18.0, 25.0)
+        else:
+            self.rastgele_carpan = random.uniform(1.5, 2.5)
+            self.rastgele_tepe   = random.uniform(10.0, 14.0)
+
+        self.ucus_sayaci.start(100)
+        self.statusBar().showMessage(f"🚀 Görev {kodu} – Uçuş aktif")
+
+    def ucusu_hesapla(self):
+        self.zaman = round(self.zaman + 0.2, 1)
+        c = self.rastgele_carpan
+        t = self.rastgele_tepe
+        irtifa = max(0, -c * (self.zaman - t) ** 2 + c * t ** 2)
+        hiz    = -2 * c * (self.zaman - t)
+        ivme   = -2 * c + random.uniform(-0.5, 0.5)   # küçük gürültü
+
+        self.lbl_irtifa.setText(f"İrtifa\n{int(irtifa)} m")
+        self.lbl_hiz.setText(f"Hız\n{int(hiz)} m/s")
+        self.lbl_ivme.setText(f"İvme\n{ivme:.1f} m/s²")
+        self.lbl_sure.setText(f"Süre\n{self.zaman} s")
+
+        ilerleme = min(100, int((self.zaman / (2 * t)) * 100))
+        self.tel_progress.setValue(ilerleme)
+
+        if irtifa <= 0 and self.zaman > 2:
+            self.ucus_sayaci.stop()
+            self._durum_guncelle("İNİŞ TAMAMLANDI", "#27ae60")
+            self.btn_firlat.setEnabled(True)
+            self.btn_firlat.setText("🔁  Yeni Uçuş")
+            self.tel_progress.setValue(100)
+
+            max_irtifa = max(self.irtifa_verisi) if self.irtifa_verisi else 0
+            max_hiz    = max(self.hiz_verisi)    if self.hiz_verisi    else 0
+            max_ivme   = max(self.ivme_verisi)   if self.ivme_verisi   else 0
+
+            try:
+                bag = sqlite3.connect("vertex_proje.db")
+                bag.cursor().execute(
+                    "INSERT INTO ucuslar (gorev_kodu,irtifa,hiz,ivme,sure,tarih,ruzgar,sicaklik,ekip,notlar) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?)",
+                    (self.aktif_gorev_kodu, round(max_irtifa, 2), round(max_hiz, 2),
+                     round(max_ivme, 2), round(self.zaman, 1),
+                     datetime.now().strftime("%d.%m.%Y %H:%M"),
+                     self.son_ruzgar, self.son_sicaklik,
+                     self.aktif_ekip, ""))
+                bag.commit()
+                bag.close()
+                self.rapor_yenile()
+                QMessageBox.information(self, "Kaydedildi",
+                    f"✅ Uçuş verisi veritabanına kaydedildi.\n\n"
+                    f"Maks. İrtifa : {int(max_irtifa)} m\n"
+                    f"Maks. Hız    : {int(max_hiz)} m/s\n"
+                    f"Süre         : {self.zaman} s")
+            except Exception as e:
+                QMessageBox.critical(self, "Veritabanı Hatası", str(e))
+            self.statusBar().showMessage(f"✅ {self.aktif_gorev_kodu} uçuşu tamamlandı – {datetime.now().strftime('%H:%M')}")
+            return
+
+        self.zaman_verisi.append(self.zaman)
+        self.irtifa_verisi.append(irtifa)
+        self.hiz_verisi.append(hiz)
+        self.ivme_verisi.append(ivme)
+        self.cizgi_irtifa.setData(self.zaman_verisi, self.irtifa_verisi)
+        self.cizgi_hiz.setData(self.zaman_verisi, self.hiz_verisi)
+        self.cizgi_ivme.setData(self.zaman_verisi, self.ivme_verisi)
+
+    def _durum_guncelle(self, metin, renk):
+        self.lbl_durum.setText(metin)
+        self.lbl_durum.setStyleSheet(
+            f"background:#fff; padding:10px; border-radius:6px; border:2px solid {renk}; color:{renk}; font-weight:bold;")
+
+    def telemetriyi_sifirla(self):
+        self.ucus_sayaci.stop()
+        self.zaman = 0.0
+        self.zaman_verisi = []
+        self.irtifa_verisi = []
+        self.hiz_verisi = []
+        self.ivme_verisi = []
+        self.cizgi_irtifa.setData([], [])
+        self.cizgi_hiz.setData([], [])
+        self.cizgi_ivme.setData([], [])
+        self.lbl_irtifa.setText("İrtifa\n0 m")
+        self.lbl_hiz.setText("Hız\n0 m/s")
+        self.lbl_ivme.setText("İvme\n0 m/s²")
+        self.lbl_sure.setText("Süre\n0.0 s")
+        self._durum_guncelle("BEKLEMEDE", "#2980b9")
+        self.btn_firlat.setEnabled(True)
+        self.btn_firlat.setText("🚀  Ateşlemeyi Başlat")
+        self.tel_progress.setValue(0)
+
+    # ══════════════════════════════════════════
+    #  3. GÖREV PLANLAMA  (tam kayıt + liste)
+    # ══════════════════════════════════════════
+    def planlama_olustur(self):
+        sayfa = QWidget()
+        d = QVBoxLayout(sayfa)
+        tema = "#8e44ad"
+        d.addWidget(self.ust_baslik_olustur("GÖREV PLANLAMA", tema))
+
+        y = QHBoxLayout()
+
+        # Sol: form
+        g_form = QGroupBox("Yeni Görev Oluştur")
+        g_form.setStyleSheet(f"QGroupBox::title {{ color: {tema}; }}")
+        f = QVBoxLayout(g_form)
+
+        self.plan_kod      = QLineEdit(); self.plan_kod.setPlaceholderText("VTX-MISYON-01")
+        self.plan_irtifa   = QDoubleSpinBox(); self.plan_irtifa.setRange(0, 30000); self.plan_irtifa.setSuffix(" m"); self.plan_irtifa.setValue(1000)
+        self.plan_yuk      = QDoubleSpinBox(); self.plan_yuk.setRange(0, 50000);   self.plan_yuk.setSuffix(" g");  self.plan_yuk.setValue(500)
+        self.plan_motor    = QComboBox(); self.plan_motor.addItems(["KATI YAKIT – L3000", "HİBRİT – M2500", "KATI YAKIT – K1000"])
+        self.plan_tarih    = QLineEdit(); self.plan_tarih.setText(datetime.now().strftime("%d.%m.%Y"))
+        self.plan_durum    = QComboBox(); self.plan_durum.addItems(["Planlandı", "Hazırlanıyor", "İptal", "Tamamlandı"])
+        self.plan_notlar   = QTextEdit(); self.plan_notlar.setFixedHeight(80); self.plan_notlar.setPlaceholderText("Görev notları...")
+        self.plan_hata     = QLabel(""); self.plan_hata.setStyleSheet("color:#e74c3c; font-weight:bold;")
+
+        alanlar = [
+            ("Görev Kodu *:",         self.plan_kod),
+            ("Hedef İrtifa:",         self.plan_irtifa),
+            ("Faydalı Yük (gram):",   self.plan_yuk),
+            ("Motor:",                self.plan_motor),
+            ("Planlanan Tarih:",      self.plan_tarih),
+            ("Durum:",                self.plan_durum),
+            ("Notlar:",               self.plan_notlar),
+        ]
+        for etiket, widget in alanlar:
+            f.addWidget(QLabel(etiket))
+            f.addWidget(widget)
+
+        f.addWidget(self.plan_hata)
+
+        btn_kaydet = QPushButton("💾  Görevi Kaydet")
+        btn_kaydet.setFixedHeight(40)
+        btn_kaydet.setStyleSheet(f"background-color:{tema}; color:white; border-radius:4px; font-weight:bold;")
+        btn_kaydet.clicked.connect(self.gorev_kaydet)
+        f.addWidget(btn_kaydet)
+        f.addStretch()
+
+        # Sağ: tablo
+        g_tablo = QGroupBox("Kayıtlı Görevler")
+        g_tablo.setStyleSheet(f"QGroupBox::title {{ color: {tema}; }}")
+        t = QVBoxLayout(g_tablo)
+
+        self.plan_tablo = QTableWidget()
+        self.plan_tablo.setColumnCount(6)
+        self.plan_tablo.setHorizontalHeaderLabels(["ID", "Görev Kodu", "İrtifa", "Motor", "Tarih", "Durum"])
+        self.plan_tablo.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self.plan_tablo.setAlternatingRowColors(True)
+        self.plan_tablo.setSelectionBehavior(QTableWidget.SelectRows)
+
+        btn_sil = QPushButton("🗑  Seçili Görevi Sil")
+        btn_sil.setStyleSheet("background-color:#e74c3c; color:white; border-radius:4px; padding:6px;")
+        btn_sil.clicked.connect(self.gorev_sil)
+
+        t.addWidget(self.plan_tablo)
+        t.addWidget(btn_sil)
+
+        y.addWidget(g_form, 1)
+        y.addWidget(g_tablo, 2)
+        d.addLayout(y)
+        self.gorev_listele()
+        return sayfa
+
+    def gorev_kaydet(self):
+        kod = self.plan_kod.text().strip()
+        if not kod:
+            self.plan_hata.setText("Hata: Görev kodu zorunludur!")
+            return
+        self.plan_hata.setText("")
+        try:
+            bag = sqlite3.connect("vertex_proje.db")
+            bag.cursor().execute(
+                "INSERT OR IGNORE INTO gorevler (gorev_kodu,hedef_irtifa,yuk_gram,motor,baslangic_tarihi,durum,notlar) VALUES (?,?,?,?,?,?,?)",
+                (kod, self.plan_irtifa.value(), self.plan_yuk.value(),
+                 self.plan_motor.currentText(), self.plan_tarih.text(),
+                 self.plan_durum.currentText(), self.plan_notlar.toPlainText()))
+            bag.commit()
+            bag.close()
+            self.gorev_listele()
+            self.plan_kod.clear()
+            self.plan_notlar.clear()
+            QMessageBox.information(self, "Başarılı", f"✅ Görev '{kod}' kaydedildi.")
+        except Exception as e:
+            QMessageBox.critical(self, "Hata", str(e))
+
+    def gorev_sil(self):
+        satir = self.plan_tablo.currentRow()
+        if satir < 0:
+            return
+        cevap = QMessageBox.question(self, "Onay", "Bu görevi silmek istiyor musunuz?", QMessageBox.Yes | QMessageBox.No)
+        if cevap == QMessageBox.Yes:
+            id_no = self.plan_tablo.item(satir, 0).text()
+            bag = sqlite3.connect("vertex_proje.db")
+            bag.cursor().execute("DELETE FROM gorevler WHERE id=?", (id_no,))
+            bag.commit()
+            bag.close()
+            self.gorev_listele()
+
+    def gorev_listele(self):
+        bag = sqlite3.connect("vertex_proje.db")
+        veri = bag.cursor().execute(
+            "SELECT id, gorev_kodu, hedef_irtifa, motor, baslangic_tarihi, durum FROM gorevler ORDER BY id DESC").fetchall()
+        bag.close()
+        self.plan_tablo.setRowCount(len(veri))
+        renk_map = {"Planlandı": "#d6eaf8", "Hazırlanıyor": "#fef9e7", "Tamamlandı": "#d5f5e3", "İptal": "#fadbd8"}
+        for i, r in enumerate(veri):
+            durum_renk = renk_map.get(r[5], "#ffffff")
+            for j, h in enumerate(r):
+                item = QTableWidgetItem(str(h))
+                item.setFlags(item.flags() & ~Qt.ItemIsEditable)
+                item.setBackground(QColor(durum_renk))
+                self.plan_tablo.setItem(i, j, item)
+
+    # ══════════════════════════════════════════
+    #  4. ENVANTERl
+    # ══════════════════════════════════════════
+    def envanter_olustur(self):
+        sayfa = QWidget()
+        d = QVBoxLayout(sayfa)
+        tema = "#16a085"
+        d.addWidget(self.ust_baslik_olustur("DONANIM ENVANTERİ", tema))
+
+        y = QHBoxLayout()
+        g_ekle = QGroupBox("Parça Ekle / Güncelle")
+        g_ekle.setStyleSheet(f"QGroupBox::title {{ color: {tema}; }}")
+        f = QVBoxLayout(g_ekle)
+
+        self.env_ad     = QLineEdit(); self.env_ad.setPlaceholderText("Parça adı")
+        self.env_stok   = QSpinBox(); self.env_stok.setRange(0, 9999)
+        self.env_kat    = QComboBox(); self.env_kat.addItems(["Sensör", "Aviyonik", "Haberleşme", "Güç", "Mekanik", "Kurtarma"])
+        self.env_durum  = QComboBox(); self.env_durum.addItems(["Uçuşa Hazır", "Testte", "Arızalı", "Siparişte"])
+        self.env_not    = QLineEdit(); self.env_not.setPlaceholderText("Notlar (isteğe bağlı)")
+        self.env_hata   = QLabel(""); self.env_hata.setStyleSheet("color:#e74c3c; font-weight:bold;")
+
+        btn_ekle = QPushButton("➕  Listeye Ekle")
+        btn_ekle.setStyleSheet(f"background-color:{tema}; color:white; border-radius:4px; padding:8px; font-weight:bold;")
+        btn_ekle.clicked.connect(self.envanter_ekle)
+
+        for w in [QLabel("Parça Adı *:"), self.env_ad, QLabel("Kategori:"), self.env_kat,
+                  QLabel("Stok Miktarı:"), self.env_stok, QLabel("Durum:"), self.env_durum,
+                  QLabel("Not:"), self.env_not, self.env_hata, btn_ekle]:
+            f.addWidget(w)
+        f.addStretch()
+
+        g_tablo = QGroupBox("Kayıtlı Donanımlar")
+        g_tablo.setStyleSheet(f"QGroupBox::title {{ color: {tema}; }}")
+        t = QVBoxLayout(g_tablo)
+
+        # Arama
+        ara_d = QHBoxLayout()
+        self.env_ara = QLineEdit(); self.env_ara.setPlaceholderText("Ara...")
+        self.env_ara.textChanged.connect(self.envanter_yenile)
+        ara_d.addWidget(QLabel("🔍")); ara_d.addWidget(self.env_ara)
+        t.addLayout(ara_d)
+
+        self.env_tablo = QTableWidget()
+        self.env_tablo.setColumnCount(6)
+        self.env_tablo.setHorizontalHeaderLabels(["ID", "Parça Adı", "Kategori", "Stok", "Durum", "Not"])
+        self.env_tablo.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self.env_tablo.setAlternatingRowColors(True)
+        self.env_tablo.setSelectionBehavior(QTableWidget.SelectRows)
+
+        btn_sil = QPushButton("🗑  Seçili Parçayı Sil")
+        btn_sil.setStyleSheet("background-color:#e74c3c; color:white; border-radius:4px; padding:6px;")
+        btn_sil.clicked.connect(self.envanter_sil)
+
+        t.addWidget(self.env_tablo)
+        t.addWidget(btn_sil)
+
+        y.addWidget(g_ekle, 1)
+        y.addWidget(g_tablo, 2)
+        d.addLayout(y)
+        self.envanter_yenile()
+        return sayfa
+
+    def envanter_ekle(self):
+        if not self.env_ad.text().strip():
+            self.env_hata.setText("Hata: Parça adı boş olamaz!")
+            return
+        self.env_hata.setText("")
+        bag = sqlite3.connect("vertex_proje.db")
+        bag.cursor().execute(
+            "INSERT INTO envanter (parca_adi,kategori,stok,durum,temin_tarihi,notlar) VALUES (?,?,?,?,?,?)",
+            (self.env_ad.text().strip(), self.env_kat.currentText(),
+             self.env_stok.value(), self.env_durum.currentText(),
+             datetime.now().strftime("%d.%m.%Y"), self.env_not.text()))
+        bag.commit(); bag.close()
+        self.envanter_yenile()
+        self.env_ad.clear(); self.env_not.clear(); self.env_stok.setValue(0)
+
+    def envanter_sil(self):
+        s = self.env_tablo.currentRow()
+        if s >= 0:
+            cevap = QMessageBox.question(self, "Onay", "Parçayı silmek istiyor musunuz?", QMessageBox.Yes | QMessageBox.No)
+            if cevap == QMessageBox.Yes:
+                bag = sqlite3.connect("vertex_proje.db")
+                bag.cursor().execute("DELETE FROM envanter WHERE id=?", (self.env_tablo.item(s, 0).text(),))
+                bag.commit(); bag.close(); self.envanter_yenile()
+
+    def envanter_yenile(self):
+        ara = self.env_ara.text().strip() if hasattr(self, 'env_ara') else ""
+        bag = sqlite3.connect("vertex_proje.db")
+        if ara:
+            v = bag.cursor().execute(
+                "SELECT id,parca_adi,kategori,stok,durum,notlar FROM envanter WHERE parca_adi LIKE ? OR kategori LIKE ?",
+                (f"%{ara}%", f"%{ara}%")).fetchall()
+        else:
+            v = bag.cursor().execute("SELECT id,parca_adi,kategori,stok,durum,notlar FROM envanter").fetchall()
+        bag.close()
+        self.env_tablo.setRowCount(len(v))
+        durum_renkler = {"Uçuşa Hazır": "#d5f5e3", "Testte": "#fef9e7", "Arızalı": "#fadbd8", "Siparişte": "#d6eaf8"}
+        for i, r in enumerate(v):
+            for j, h in enumerate(r):
+                item = QTableWidgetItem(str(h))
+                item.setFlags(item.flags() & ~Qt.ItemIsEditable)
+                if j == 4:
+                    item.setBackground(QColor(durum_renkler.get(str(h), "#ffffff")))
+                self.env_tablo.setItem(i, j, item)
+
+    # ══════════════════════════════════════════
+    #  5. TAKIM YÖNETİMİ
+    # ══════════════════════════════════════════
+    def takim_olustur(self):
+        sayfa = QWidget()
+        d = QVBoxLayout(sayfa)
+        tema = "#d35400"
+        d.addWidget(self.ust_baslik_olustur("TAKIM YÖNETİMİ", tema))
+
+        y = QHBoxLayout()
+        g = QGroupBox("Personel Ekle")
+        g.setStyleSheet(f"QGroupBox::title {{ color: {tema}; }}")
+        f = QVBoxLayout(g)
+
+        self.takim_ad      = QLineEdit(); self.takim_ad.setPlaceholderText("Ad Soyad")
+        self.takim_birim   = QComboBox(); self.takim_birim.addItems(["Aviyonik", "Mekanik", "Yazılım", "Faydalı Yük", "Kurtarma"])
+        self.takim_gorev   = QComboBox(); self.takim_gorev.addItems(["Üye", "Birim Kaptanı", "Takım Kaptanı", "Danışman"])
+        self.takim_iletisim = QLineEdit(); self.takim_iletisim.setPlaceholderText("E-posta / Telefon")
+        self.takim_hata    = QLabel(""); self.takim_hata.setStyleSheet("color:#e74c3c; font-weight:bold;")
+
+        btn = QPushButton("💾  Kaydet")
+        btn.setStyleSheet(f"background-color:{tema}; color:white; border-radius:4px; padding:8px; font-weight:bold;")
+        btn.clicked.connect(self.takim_ekle)
+
+        for w in [QLabel("Ad Soyad *:"), self.takim_ad, QLabel("Birim:"), self.takim_birim,
+                  QLabel("Görev:"), self.takim_gorev, QLabel("İletişim:"), self.takim_iletisim,
+                  self.takim_hata, btn]:
+            f.addWidget(w)
+        f.addStretch()
+
+        g2 = QGroupBox("Takım Listesi")
+        g2.setStyleSheet(f"QGroupBox::title {{ color: {tema}; }}")
+        t = QVBoxLayout(g2)
+
+        self.takim_tablo = QTableWidget()
+        self.takim_tablo.setColumnCount(5)
+        self.takim_tablo.setHorizontalHeaderLabels(["ID", "Ad Soyad", "Birim", "Görev", "İletişim"])
+        self.takim_tablo.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self.takim_tablo.setAlternatingRowColors(True)
+        self.takim_tablo.setSelectionBehavior(QTableWidget.SelectRows)
+
+        btn_sil = QPushButton("🗑  Seçili Personeli Sil")
+        btn_sil.setStyleSheet("background-color:#e74c3c; color:white; border-radius:4px; padding:6px;")
+        btn_sil.clicked.connect(self.takim_sil)
+
+        t.addWidget(self.takim_tablo)
+        t.addWidget(btn_sil)
+
+        y.addWidget(g, 1); y.addWidget(g2, 2)
+        d.addLayout(y)
+        self.takim_yenile()
+        return sayfa
+
+    def takim_ekle(self):
+        if not self.takim_ad.text().strip():
+            self.takim_hata.setText("Hata: Personel adı giriniz!")
+            return
+        self.takim_hata.setText("")
+        bag = sqlite3.connect("vertex_proje.db")
+        bag.cursor().execute("INSERT INTO takim (ad_soyad,birim,gorev,iletisim) VALUES (?,?,?,?)",
+            (self.takim_ad.text().strip(), self.takim_birim.currentText(),
+             self.takim_gorev.currentText(), self.takim_iletisim.text()))
+        bag.commit(); bag.close()
+        self.takim_yenile()
+        self.takim_ad.clear(); self.takim_iletisim.clear()
+
+    def takim_sil(self):
+        s = self.takim_tablo.currentRow()
+        if s >= 0:
+            cevap = QMessageBox.question(self, "Onay", "Personeli silmek istiyor musunuz?", QMessageBox.Yes | QMessageBox.No)
+            if cevap == QMessageBox.Yes:
+                bag = sqlite3.connect("vertex_proje.db")
+                bag.cursor().execute("DELETE FROM takim WHERE id=?", (self.takim_tablo.item(s, 0).text(),))
+                bag.commit(); bag.close(); self.takim_yenile()
+
+    def takim_yenile(self):
+        bag = sqlite3.connect("vertex_proje.db")
+        v = bag.cursor().execute("SELECT id,ad_soyad,birim,gorev,iletisim FROM takim").fetchall()
+        bag.close()
+        self.takim_tablo.setRowCount(len(v))
+        for i, r in enumerate(v):
+            for j, h in enumerate(r):
+                item = QTableWidgetItem(str(h))
+                item.setFlags(item.flags() & ~Qt.ItemIsEditable)
+                self.takim_tablo.setItem(i, j, item)
+
+    # ══════════════════════════════════════════
+    #  6. HAVA DURUMU  (Meteoroloji + GO/NO-GO)
+    # ══════════════════════════════════════════
+    def hava_durumu_olustur(self):
+        sayfa = QWidget()
+        d = QVBoxLayout(sayfa)
+        tema = "#d68910"
+        d.addWidget(self.ust_baslik_olustur("METEOROLOJİ ANALİZİ", tema))
+
+        y = QHBoxLayout()
+
+        # Sol: form
+        g = QGroupBox("Hava Koşulları Giriş")
+        g.setStyleSheet(f"QGroupBox::title {{ color: {tema}; }}")
+        f = QVBoxLayout(g)
+
+        self.hava_ruzgar   = QSpinBox(); self.hava_ruzgar.setRange(0, 200); self.hava_ruzgar.setSuffix(" km/s")
+        self.hava_sicaklik = QSpinBox(); self.hava_sicaklik.setRange(-50, 60); self.hava_sicaklik.setSuffix(" °C"); self.hava_sicaklik.setValue(20)
+        self.hava_nem      = QSpinBox(); self.hava_nem.setRange(0, 100); self.hava_nem.setSuffix(" %"); self.hava_nem.setValue(50)
+        self.hava_basinc   = QSpinBox(); self.hava_basinc.setRange(900, 1100); self.hava_basinc.setSuffix(" hPa"); self.hava_basinc.setValue(1013)
+        self.hava_bulut    = QComboBox(); self.hava_bulut.addItems(["Açık", "Az Bulutlu", "Çok Bulutlu", "Kapalı", "Yağmurlu", "Fırtınalı"])
+        self.hava_hata     = QLabel(""); self.hava_hata.setStyleSheet("color:#e74c3c; font-weight:bold;")
+
+        btn = QPushButton("🌤️  Koşulları Analiz Et")
+        btn.setFixedHeight(44)
+        btn.setStyleSheet(f"background-color:{tema}; color:white; border-radius:5px; font-weight:bold; font-size:13px;")
+        btn.clicked.connect(self.hava_analiz_yap)
+
+        for w in [QLabel("Rüzgar Hızı:"), self.hava_ruzgar,
+                  QLabel("Sıcaklık:"), self.hava_sicaklik,
+                  QLabel("Nem:"), self.hava_nem,
+                  QLabel("Basınç:"), self.hava_basinc,
+                  QLabel("Hava Durumu:"), self.hava_bulut,
+                  self.hava_hata]:
+            f.addWidget(w)
+        f.addSpacing(10); f.addWidget(btn); f.addStretch()
+
+        # Sağ: sonuç + tarihçe
+        g2 = QGroupBox("Analiz Sonucu & Geçmiş")
+        g2.setStyleSheet(f"QGroupBox::title {{ color: {tema}; }}")
+        f2 = QVBoxLayout(g2)
+
+        self.hava_sonuc = QLabel("Durum: Bekleniyor")
+        self.hava_sonuc.setFont(QFont("Segoe UI", 15, QFont.Bold))
+        self.hava_sonuc.setAlignment(Qt.AlignCenter)
+        self.hava_sonuc.setFixedHeight(70)
+        self.hava_sonuc.setStyleSheet("padding:15px; border:1px solid #bdc3c7; border-radius:6px; background:#fdfdfd;")
+
+        self.hava_detay = QTextEdit()
+        self.hava_detay.setReadOnly(True)
+        self.hava_detay.setPlaceholderText("Analiz detayları burada görüntülenecek...")
+
+        f2.addWidget(self.hava_sonuc)
+        f2.addWidget(QLabel("Detay Rapor:"))
+        f2.addWidget(self.hava_detay)
+
+        y.addWidget(g, 1); y.addWidget(g2, 1)
+        d.addLayout(y)
+        return sayfa
+
+    def hava_analiz_yap(self):
+        r = self.hava_ruzgar.value()
+        s = self.hava_sicaklik.value()
+        n = self.hava_nem.value()
+        b = self.hava_basinc.value()
+        bulut = self.hava_bulut.currentText()
+
+        # GO/NO-GO kriterleri
+        problemler = []
+        if r > 30:   problemler.append(f"⛔ Rüzgar hızı {r} km/s (limit: 30)")
+        if s < -5:   problemler.append(f"⛔ Sıcaklık çok düşük ({s}°C)")
+        if s > 40:   problemler.append(f"⛔ Sıcaklık çok yüksek ({s}°C)")
+        if n > 90:   problemler.append(f"⛔ Nem çok yüksek (%{n})")
+        if b < 960:  problemler.append(f"⛔ Basınç çok düşük ({b} hPa)")
+        if bulut in ["Yağmurlu", "Fırtınalı"]: problemler.append(f"⛔ Hava durumu: {bulut}")
+
+        # Kaydet
+        self.son_ruzgar    = str(r)
+        self.son_sicaklik  = str(s)
+
+        zaman = datetime.now().strftime("%H:%M:%S")
+
+        if problemler:
+            self.hava_sonuc.setText("🚫  NO-GO – Fırlatma İptal!")
+            self.hava_sonuc.setStyleSheet("color:white; background:#e74c3c; padding:15px; border-radius:6px; font-size:15px; font-weight:bold;")
+            detay = f"[{zaman}]  ❌  NO-GO\n" + "\n".join(problemler)
+        else:
+            self.hava_sonuc.setText("✅  GO – Fırlatmaya İzin Verildi!")
+            self.hava_sonuc.setStyleSheet("color:white; background:#27ae60; padding:15px; border-radius:6px; font-size:15px; font-weight:bold;")
+            detay = (f"[{zaman}]  ✅  GO\n"
+                     f"  Rüzgar    : {r} km/s\n"
+                     f"  Sıcaklık  : {s} °C\n"
+                     f"  Nem       : %{n}\n"
+                     f"  Basınç    : {b} hPa\n"
+                     f"  Hava      : {bulut}")
+
+        mevcut = self.hava_detay.toPlainText()
+        self.hava_detay.setPlainText(detay + ("\n\n" + mevcut if mevcut else ""))
+        self.statusBar().showMessage(f"Hava analizi: {'GO ✅' if not problemler else 'NO-GO ❌'}  –  {zaman}")
+
+    # ══════════════════════════════════════════
+    #  7. RAPORLAR
+    # ══════════════════════════════════════════
+    def rapor_olustur(self):
+        sayfa = QWidget()
+        d = QVBoxLayout(sayfa)
+        tema = "#c0392b"
+        d.addWidget(self.ust_baslik_olustur("UÇUŞ RAPORLARI & ÇIKTILAR", tema))
+
+        # İstatistik kartları
+        ist_d = QHBoxLayout()
+        self.lbl_toplam_ucus   = QLabel("Toplam Uçuş\n–")
+        self.lbl_max_irtifa    = QLabel("Maks. İrtifa\n–")
+        self.lbl_ort_hiz       = QLabel("Ort. Hız\n–")
+        for lbl in [self.lbl_toplam_ucus, self.lbl_max_irtifa, self.lbl_ort_hiz]:
+            lbl.setAlignment(Qt.AlignCenter)
+            lbl.setFont(QFont("Segoe UI", 11, QFont.Bold))
+            lbl.setStyleSheet(f"background:#fff; padding:10px; border-radius:6px; border:2px solid {tema}; color:{tema};")
+            ist_d.addWidget(lbl)
+        d.addLayout(ist_d)
+
+        grup = QGroupBox("Veritabanı Kayıtları")
+        grup.setStyleSheet(f"QGroupBox::title {{ color: {tema}; }}")
+        form = QVBoxLayout(grup)
+
+        # Arama
+        ara_d = QHBoxLayout()
+        self.rapor_ara = QLineEdit(); self.rapor_ara.setPlaceholderText("Görev koduna göre ara...")
+        self.rapor_ara.textChanged.connect(self.rapor_yenile)
+        ara_d.addWidget(QLabel("🔍")); ara_d.addWidget(self.rapor_ara)
+        form.addLayout(ara_d)
+
+        self.tablo_rapor = QTableWidget()
+        self.tablo_rapor.setColumnCount(7)
+        self.tablo_rapor.setHorizontalHeaderLabels(["ID", "Görev Kodu", "İrtifa (m)", "Hız (m/s)", "Süre (s)", "Tarih", "Hava"])
+        self.tablo_rapor.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self.tablo_rapor.setSelectionBehavior(QTableWidget.SelectRows)
+        self.tablo_rapor.setAlternatingRowColors(True)
+
+        btn_d = QHBoxLayout()
+        btn_csv = QPushButton("📊  Excel / CSV")
+        btn_csv.setFixedHeight(40)
+        btn_csv.setStyleSheet("background-color:#7f8c8d; color:white; border-radius:4px; font-weight:bold;")
+        btn_csv.clicked.connect(self.csv_olustur)
+
+        btn_pdf = QPushButton("📄  PDF Teknik Rapor")
+        btn_pdf.setFixedHeight(40)
+        btn_pdf.setStyleSheet(f"background-color:{tema}; color:white; border-radius:4px; font-weight:bold;")
+        btn_pdf.clicked.connect(self.pdf_rapor_olustur)
+
+        btn_sil = QPushButton("🗑  Seçili Kaydı Sil")
+        btn_sil.setFixedHeight(40)
+        btn_sil.setStyleSheet("background-color:#922b21; color:white; border-radius:4px; font-weight:bold;")
+        btn_sil.clicked.connect(self.rapor_sil)
+
+        btn_d.addWidget(btn_csv); btn_d.addWidget(btn_pdf); btn_d.addWidget(btn_sil)
+
+        form.addWidget(self.tablo_rapor)
+        form.addLayout(btn_d)
+        d.addWidget(grup)
+        self.rapor_yenile()
+        return sayfa
+
+    def rapor_yenile(self):
+        try:
+            ara = self.rapor_ara.text().strip() if hasattr(self, 'rapor_ara') else ""
+            bag = sqlite3.connect("vertex_proje.db")
+            if ara:
+                v = bag.cursor().execute(
+                    "SELECT id,gorev_kodu,irtifa,hiz,sure,tarih,ruzgar FROM ucuslar WHERE gorev_kodu LIKE ? ORDER BY id DESC",
+                    (f"%{ara}%",)).fetchall()
+            else:
+                v = bag.cursor().execute(
+                    "SELECT id,gorev_kodu,irtifa,hiz,sure,tarih,ruzgar FROM ucuslar ORDER BY id DESC").fetchall()
+
+            istatistik = bag.cursor().execute(
+                "SELECT COUNT(*), MAX(irtifa), AVG(hiz) FROM ucuslar").fetchone()
+            bag.close()
+
+            if istatistik and istatistik[0]:
+                self.lbl_toplam_ucus.setText(f"Toplam Uçuş\n{istatistik[0]}")
+                self.lbl_max_irtifa.setText(f"Maks. İrtifa\n{int(istatistik[1])} m")
+                self.lbl_ort_hiz.setText(f"Ort. Hız\n{istatistik[2]:.1f} m/s")
+
+            self.tablo_rapor.setRowCount(len(v))
+            for i, r in enumerate(v):
+                for j, h in enumerate(r):
+                    item = QTableWidgetItem(str(h))
+                    item.setFlags(item.flags() & ~Qt.ItemIsEditable)
+                    self.tablo_rapor.setItem(i, j, item)
+        except Exception:
+            pass
+
+    def rapor_sil(self):
+        satir = self.tablo_rapor.currentRow()
+        if satir < 0:
+            return
+        cevap = QMessageBox.question(self, "Onay", "Bu uçuş kaydını silmek istiyor musunuz?", QMessageBox.Yes | QMessageBox.No)
+        if cevap == QMessageBox.Yes:
+            id_no = self.tablo_rapor.item(satir, 0).text()
+            bag = sqlite3.connect("vertex_proje.db")
+            bag.cursor().execute("DELETE FROM ucuslar WHERE id=?", (id_no,))
+            bag.commit(); bag.close()
+            self.rapor_yenile()
+
+    def pdf_rapor_olustur(self):
+        satir = self.tablo_rapor.currentRow()
+        if satir < 0:
+            QMessageBox.warning(self, "Seçim Hatası", "Lütfen tablodan bir uçuş seçin.")
+            return
+
+        id_no  = self.tablo_rapor.item(satir, 0).text()
+        gorev  = self.tablo_rapor.item(satir, 1).text()
+        irtifa = self.tablo_rapor.item(satir, 2).text()
+        hiz    = self.tablo_rapor.item(satir, 3).text()
+        sure   = self.tablo_rapor.item(satir, 4).text()
+        tarih  = self.tablo_rapor.item(satir, 5).text()
+
+        bag = sqlite3.connect("vertex_proje.db")
+        ucus = bag.cursor().execute(
+            "SELECT ruzgar,sicaklik,ekip,ivme,notlar FROM ucuslar WHERE id=?", (id_no,)).fetchone()
+        bag.close()
+
+        ruzgar   = ucus[0] if ucus else "–"
+        sicaklik = ucus[1] if ucus else "–"
+        ekip     = ucus[2] if ucus and ucus[2] else "–"
+        ivme     = ucus[3] if ucus else "–"
+        notlar   = ucus[4] if ucus and ucus[4] else "–"
+
+        yol, _ = QFileDialog.getSaveFileName(self, "PDF Kaydet", f"Rapor_{gorev}.pdf", "PDF Dosyası (*.pdf)")
+        if not yol:
+            return
+
+        c = canvas.Canvas(yol, pagesize=A4)
+        W, H = A4
+
+        # Başlık bloğu
+        c.setFillColorRGB(0.75, 0.22, 0.17)
+        c.rect(0, H - 80, W, 80, fill=1, stroke=0)
+        c.setFillColorRGB(1, 1, 1)
+        c.setFont("Helvetica-Bold", 18)
+        c.drawCentredString(W / 2, H - 40, "VERTEX ROKET TAKIMI – TEKNİK UCUS RAPORU")
+        c.setFont("Helvetica", 11)
+        c.drawCentredString(W / 2, H - 60, f"Rapor No: {id_no}  |  Üretildi: {datetime.now().strftime('%d.%m.%Y %H:%M')}")
+
+        y = H - 110
+        def bolum_baslik(metin):
+            nonlocal y
+            y -= 10
+            c.setFillColorRGB(0.13, 0.63, 0.52)
+            c.rect(40, y - 4, W - 80, 20, fill=1, stroke=0)
+            c.setFillColorRGB(1, 1, 1)
+            c.setFont("Helvetica-Bold", 12)
+            c.drawString(46, y + 2, metin)
+            y -= 28
+            c.setFillColorRGB(0, 0, 0)
+
+        def satir(etiket, deger):
+            nonlocal y
+            c.setFont("Helvetica-Bold", 10)
+            c.setFillColorRGB(0.2, 0.2, 0.2)
+            c.drawString(55, y, etiket)
+            c.setFont("Helvetica", 10)
+            c.drawString(200, y, str(deger))
+            y -= 18
+
+        bolum_baslik("GOREV BILGILERI")
+        satir("Gorev Kodu:", gorev)
+        satir("Ucus Tarihi:", tarih)
+
+        bolum_baslik("UCUS ANALIZ VERILERI")
+        satir("Maksimum Irtifa:", f"{irtifa} m")
+        satir("Maksimum Hiz:", f"{hiz} m/s")
+        satir("Maksimum Ivme:", f"{ivme} m/s²")
+        satir("Toplam Sure:", f"{sure} s")
+
+        bolum_baslik("METEOROLOJIK KOSULLAR")
+        satir("Ruzgar Hizi:", f"{ruzgar} km/s")
+        satir("Sicaklik:", f"{sicaklik} C")
+
+        bolum_baslik("GOREVLI PERSONEL")
+        for uye in ekip.split(", "):
+            satir("", f"• {uye}")
+
+        bolum_baslik("NOTLAR")
+        c.setFont("Helvetica", 10)
+        c.drawString(55, y, notlar)
+
+        # Alt çizgi
+        c.setStrokeColorRGB(0.75, 0.22, 0.17)
+        c.line(40, 50, W - 40, 50)
+        c.setFont("Helvetica-Oblique", 9)
+        c.setFillColorRGB(0.4, 0.4, 0.4)
+        c.drawCentredString(W / 2, 35, "Bu rapor Vertex Yer Istasyonu Yazilimi tarafindan otomatik olarak uretilmistir.")
+
+        c.save()
+        QMessageBox.information(self, "Başarılı", f"✅ PDF raporu oluşturuldu:\n{yol}")
+
+    def csv_olustur(self):
+        yol, _ = QFileDialog.getSaveFileName(self, "Kaydet", "UcusRaporlari.csv", "CSV (*.csv)")
+        if yol:
+            bag = sqlite3.connect("vertex_proje.db")
+            v = bag.cursor().execute(
+                "SELECT id,gorev_kodu,irtifa,hiz,ivme,sure,tarih,ruzgar,sicaklik,ekip,notlar FROM ucuslar").fetchall()
+            bag.close()
+            with open(yol, 'w', newline='', encoding='utf-8-sig') as f:
+                w = csv.writer(f)
+                w.writerow(["ID", "Görev Kodu", "İrtifa (m)", "Hız (m/s)", "İvme (m/s²)", "Süre (s)", "Tarih", "Rüzgar", "Sıcaklık", "Ekip", "Notlar"])
+                w.writerows(v)
+            QMessageBox.information(self, "Başarılı", f"✅ CSV dosyası kaydedildi:\n{yol}")
+
+
+# ─────────────────────────────────────────────
+if __name__ == "__main__":
+    app = QApplication(sys.argv)
+    app.setStyle("Fusion")
+    pencere = AnaPencere()
+    pencere.show()
+    sys.exit(app.exec_())
